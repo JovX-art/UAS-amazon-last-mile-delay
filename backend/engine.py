@@ -11,12 +11,25 @@ import io
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
-import uuid
+import secrets
+import time
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import joblib
 import numpy as np
 import pandas as pd
+
+BATCH_CACHE_TTL_SECONDS = 900  # 15-minute TTL for temporary in-memory batch exports
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@")
+
+
+def sanitize_csv_cell(val: Any) -> Any:
+    """Prevent CSV / Excel formula injection by neutralizing dangerous leading characters."""
+    if isinstance(val, str):
+        stripped = val.lstrip(" \t\r\n")
+        if val.startswith(("\t", "\r")) or stripped.startswith(_CSV_FORMULA_PREFIXES):
+            return "'" + val
+    return val
 
 # Valid categorical options (matching training data)
 VALID_WEATHERS = ["Sunny", "Cloudy", "Fog", "Stormy", "Sandstorms", "Windy"]
@@ -219,8 +232,18 @@ class DeliveryInferenceEngine:
             **self.artifact.get("policy_thresholds", {}),
         }
         self.features: List[str] = list(self.artifact["features"])
-        # Lightweight LRU cache (max 3 recent batches) for full-dataset CSV export
-        self._batch_cache: OrderedDict[str, pd.DataFrame] = OrderedDict()
+        # Lightweight LRU + 15-minute TTL cache (max 3 recent batches) for full-dataset CSV export
+        self._batch_cache: OrderedDict[str, Tuple[float, pd.DataFrame]] = OrderedDict()
+
+    def _prune_expired_batches(self) -> None:
+        now = time.monotonic()
+        expired = [k for k, (exp, _) in self._batch_cache.items() if exp <= now]
+        for k in expired:
+            self._batch_cache.pop(k, None)
+
+    def has_valid_batch(self, batch_id: str) -> bool:
+        self._prune_expired_batches()
+        return batch_id in self._batch_cache
 
     @staticmethod
     def _resolve_model_path(explicit_path: Optional[str]) -> Path:
@@ -503,8 +526,9 @@ class DeliveryInferenceEngine:
             "prob": probs[sort_idx],
         })
 
-        batch_id = uuid.uuid4().hex[:12]
-        self._batch_cache[batch_id] = scored
+        self._prune_expired_batches()
+        batch_id = secrets.token_urlsafe(24)
+        self._batch_cache[batch_id] = (time.monotonic() + BATCH_CACHE_TTL_SECONDS, scored)
         while len(self._batch_cache) > 3:
             self._batch_cache.popitem(last=False)
 
@@ -579,9 +603,11 @@ class DeliveryInferenceEngine:
         self, batch_id: str, tier: str = "high", policy: str = "balanced"
     ) -> Iterator[str]:
         """Stream full CSV export (all screened rows or high-risk subset) from cached batch."""
-        scored = self._batch_cache.get(batch_id)
-        if scored is None:
+        self._prune_expired_batches()
+        entry = self._batch_cache.get(batch_id)
+        if entry is None:
             raise KeyError("Sesi batch tidak ditemukan atau sudah kedaluwarsa. Unggah ulang CSV.")
+        _, scored = entry
 
         th = float(self.policy_thresholds.get(policy, self.optimal_threshold))
         subset = scored[scored["prob"] > 0.65] if tier == "high" else scored
@@ -626,19 +652,19 @@ class DeliveryInferenceEngine:
             }
             actions = build_prescriptive_actions(row_dict, p, th)
             writer.writerow([
-                str(r.order_id),
+                sanitize_csv_cell(str(r.order_id)),
                 round(p * 100.0, 2),
-                t["label"],
+                sanitize_csv_cell(t["label"]),
                 "BERISIKO TERLAMBAT" if is_del else "TEPAT WAKTU",
                 float(r.Agent_Rating),
                 float(r.Distance_km),
-                str(r.Traffic),
-                str(r.Weather),
-                str(r.Vehicle),
-                str(r.Area),
-                str(r.Category),
+                sanitize_csv_cell(str(r.Traffic)),
+                sanitize_csv_cell(str(r.Weather)),
+                sanitize_csv_cell(str(r.Vehicle)),
+                sanitize_csv_cell(str(r.Area)),
+                sanitize_csv_cell(str(r.Category)),
                 int(r.Order_Hour),
-                " | ".join(a["title"] for a in actions),
+                sanitize_csv_cell(" | ".join(a["title"] for a in actions)),
             ])
             if idx % 1000 == 0:
                 yield buf.getvalue()

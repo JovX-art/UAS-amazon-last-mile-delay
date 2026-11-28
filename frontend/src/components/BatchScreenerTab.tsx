@@ -111,8 +111,14 @@ export default function BatchScreenerTab({ policy }: BatchScreenerTabProps) {
       "Rekomendasi_Aksi_Otomatis",
     ];
     const escapeCell = (v: string | number) => {
-      const s = String(v);
-      return s.includes(",") || s.includes('"') ? `"${s.replace(/"/g, '""')}"` : s;
+      let s = String(v);
+      // Neutralize CSV / Excel formula injection on string cells
+      if (typeof v === "string" && (/^[\s]*[=+\-@]/.test(s) || /^[\t\r]/.test(s))) {
+        s = `'${s}`;
+      }
+      return s.includes(",") || s.includes('"') || s.includes("\n")
+        ? `"${s.replace(/"/g, '""')}"`
+        : s;
     };
     const csvLines = [
       headers.join(","),

@@ -6,19 +6,23 @@ Endpoints:
   - POST /api/predict
   - POST /api/what-if
   - POST /api/batch
+  - GET  /api/batch/export/{batch_id}
   - GET  /api/batch/sample
 """
 from __future__ import annotations
 
+from collections import defaultdict, deque
 import io
+import logging
 import os
 from pathlib import Path
-from typing import Literal, Optional
+import time
+from typing import Deque, Dict, Literal, Optional
 
 import pandas as pd
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from engine import (
@@ -31,7 +35,14 @@ from engine import (
     VALID_WEATHERS,
 )
 
+logger = logging.getLogger("amazon_delivery_api")
+
 MAX_CSV_BYTES = 20 * 1024 * 1024  # 20 MB upload guard (supports full amazon_delivery.csv ~5.7 MB)
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB chunked streaming read guard
+
+RATE_LIMIT_WINDOW_SEC = 60.0
+RATE_LIMIT_GENERAL = int(os.getenv("RATE_LIMIT_GENERAL", "120"))  # requests / min / IP
+RATE_LIMIT_UPLOAD = int(os.getenv("RATE_LIMIT_UPLOAD", "10"))     # batch CSV uploads / min / IP
 
 WeatherLiteral = Literal["Sunny", "Cloudy", "Fog", "Stormy", "Sandstorms", "Windy"]
 TrafficLiteral = Literal["Low", "Medium", "High", "Jam"]
@@ -46,18 +57,79 @@ CategoryLiteral = Literal[
 app = FastAPI(
     title="Amazon Last-Mile Delivery Delay Prescriptive API",
     description="Supervised Classification (Random Forest Tuned) + Prescriptive Decision Engine (Responsible AI)",
-    version="1.0.0",
+    version="1.1.0",
 )
 
-# CORS — allow local Next.js dev & Vercel production origins
-allowed_origins = os.getenv("ALLOWED_ORIGINS", "*").split(",")
+# CORS — restrict to explicit local origins by default; set ALLOWED_ORIGINS in cloud deployment
+raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000")
+allowed_origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[o.strip() for o in allowed_origins],
+    allow_origins=allowed_origins,
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Accept"],
 )
+
+# Lightweight in-memory sliding-window rate limiter per client IP
+_rate_buckets: Dict[str, Deque[float]] = defaultdict(deque)
+
+
+def _extract_client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        first_ip = fwd.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate_limit(bucket_key: str, limit: int) -> bool:
+    now = time.monotonic()
+    dq = _rate_buckets[bucket_key]
+    cutoff = now - RATE_LIMIT_WINDOW_SEC
+    while dq and dq[0] <= cutoff:
+        dq.popleft()
+    if len(dq) >= limit:
+        return False
+    dq.append(now)
+    # Periodic memory bound if thousands of unique IPs ever hit the server
+    if len(_rate_buckets) > 5000:
+        stale = [k for k, v in _rate_buckets.items() if not v or v[-1] <= cutoff]
+        for k in stale:
+            _rate_buckets.pop(k, None)
+    return True
+
+
+@app.middleware("http")
+async def security_headers_and_rate_limit(request: Request, call_next):
+    path = request.url.path
+    if request.method != "OPTIONS" and path.startswith("/api/"):
+        ip = _extract_client_ip(request)
+        if path == "/api/batch" and request.method == "POST":
+            allowed = _check_rate_limit(f"upload:{ip}", RATE_LIMIT_UPLOAD)
+        else:
+            allowed = _check_rate_limit(f"api:{ip}", RATE_LIMIT_GENERAL)
+        if not allowed:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Terlalu banyak permintaan. Silakan coba lagi dalam 1 menit."},
+                headers={
+                    "Retry-After": str(int(RATE_LIMIT_WINDOW_SEC)),
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                },
+            )
+
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    if path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
 
 engine = DeliveryInferenceEngine()
 
@@ -72,15 +144,15 @@ class OrderInput(BaseModel):
     category: CategoryLiteral = Field("Electronics")
     # Dual-Mode location: either distance_km OR raw coordinates
     distance_km: Optional[float] = Field(None, ge=0.1, le=100.0)
-    store_latitude: Optional[float] = Field(None)
-    store_longitude: Optional[float] = Field(None)
-    drop_latitude: Optional[float] = Field(None)
-    drop_longitude: Optional[float] = Field(None)
+    store_latitude: Optional[float] = Field(None, ge=-90.0, le=90.0)
+    store_longitude: Optional[float] = Field(None, ge=-180.0, le=180.0)
+    drop_latitude: Optional[float] = Field(None, ge=-90.0, le=90.0)
+    drop_longitude: Optional[float] = Field(None, ge=-180.0, le=180.0)
     # Temporal: either order_hour/order_day_of_week OR order_date/order_time
     order_hour: Optional[int] = Field(None, ge=0, le=23)
     order_day_of_week: Optional[int] = Field(None, ge=0, le=6)
-    order_date: Optional[str] = Field(None)
-    order_time: Optional[str] = Field(None)
+    order_date: Optional[str] = Field(None, max_length=32)
+    order_time: Optional[str] = Field(None, max_length=16)
     policy: Literal["customer_first", "balanced", "precision_first"] = Field("balanced")
 
     @field_validator("weather", "traffic", "category", mode="before")
@@ -127,6 +199,22 @@ class WhatIfRequest(BaseModel):
     policy: Literal["customer_first", "balanced", "precision_first"] = Field("balanced")
 
 
+async def _read_upload_bounded(file: UploadFile, max_bytes: int) -> bytes:
+    """Stream-read an uploaded file in 1 MB chunks and abort immediately if > max_bytes."""
+    buf = bytearray()
+    while True:
+        chunk = await file.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail="Ukuran file CSV melebihi batas maksimum 20 MB.",
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 @app.get("/health")
 def health_check():
     return {
@@ -167,8 +255,13 @@ def predict_order(order: OrderInput):
             )
     try:
         return engine.predict_single(payload, policy=order.policy)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Parameter input pesanan tidak valid.")
+    except Exception:
+        logger.exception("Unhandled error in /api/predict")
+        raise HTTPException(
+            status_code=500, detail="Terjadi kesalahan internal saat memproses prediksi."
+        )
 
 
 @app.post("/api/what-if")
@@ -192,8 +285,13 @@ def simulate_what_if(req: WhatIfRequest):
             req.overrides.model_dump(exclude_none=True),
             policy=req.policy,
         )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Parameter simulasi What-If tidak valid.")
+    except Exception:
+        logger.exception("Unhandled error in /api/what-if")
+        raise HTTPException(
+            status_code=500, detail="Terjadi kesalahan internal saat menjalankan simulasi."
+        )
 
 
 @app.post("/api/batch")
@@ -205,20 +303,21 @@ async def screen_batch_csv(
     if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="File harus berformat .csv")
     try:
-        raw_bytes = await file.read()
-        if len(raw_bytes) > MAX_CSV_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="Ukuran file CSV melebihi batas maksimum 20 MB.",
-            )
+        raw_bytes = await _read_upload_bounded(file, MAX_CSV_BYTES)
+        if not raw_bytes.strip():
+            raise HTTPException(status_code=422, detail="Berkas CSV kosong.")
         df_raw = pd.read_csv(io.BytesIO(raw_bytes))
         return engine.screen_batch_dataframe(df_raw, policy=policy, max_rows=max_rows)
     except HTTPException:
         raise
     except ValueError as ve:
         raise HTTPException(status_code=422, detail=str(ve))
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Gagal memproses CSV: {exc}")
+    except Exception:
+        logger.exception("Failed to parse/screen uploaded CSV")
+        raise HTTPException(
+            status_code=400,
+            detail="Berkas CSV tidak dapat dibaca. Pastikan format kolom mengikuti amazon_delivery.csv.",
+        )
 
 
 @app.get("/api/batch/export/{batch_id}")
@@ -228,10 +327,10 @@ def export_batch_csv(
     policy: Literal["customer_first", "balanced", "precision_first"] = Query("balanced"),
 ):
     """Stream full batch screening results as downloadable CSV (all rows, not truncated)."""
-    if batch_id not in engine._batch_cache:
+    if len(batch_id) > 64 or not engine.has_valid_batch(batch_id):
         raise HTTPException(
             status_code=404,
-            detail="Sesi batch tidak ditemukan atau sudah kedaluwarsa. Unggah ulang CSV.",
+            detail="Sesi batch tidak ditemukan atau sudah kedaluwarsa (TTL 15 menit). Unggah ulang CSV.",
         )
     filename = (
         "amazon_high_risk_orders.csv" if tier == "high" else "amazon_all_screened_orders.csv"
