@@ -179,7 +179,17 @@ async function handleResponse<T>(res: Response): Promise<T> {
     let msg = `HTTP ${res.status}`;
     try {
       const err = await res.json();
-      msg = err.detail || msg;
+      if (typeof err?.detail === "string") {
+        msg = err.detail;
+      } else if (Array.isArray(err?.detail)) {
+        const parts = err.detail.map((item: { loc?: unknown[]; msg?: string }) => {
+          const field = Array.isArray(item.loc)
+            ? String(item.loc[item.loc.length - 1] ?? "input")
+            : "input";
+          return `${field}: ${item.msg ?? "tidak valid"}`;
+        });
+        msg = `Validasi input gagal — ${parts.join("; ")}`;
+      }
     } catch {
       // ignore json parse error
     }

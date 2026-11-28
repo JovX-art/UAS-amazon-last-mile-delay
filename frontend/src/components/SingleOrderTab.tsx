@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Loader2 } from "lucide-react";
+import { AlertTriangle, ArrowRight, Loader2 } from "lucide-react";
 import {
   OrderPayload,
   PolicyMode,
@@ -42,10 +42,10 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
   const [area, setArea] = useState(defaultPreset.values.area);
   const [category, setCategory] = useState(defaultPreset.values.category);
   const [distanceKm, setDistanceKm] = useState(defaultPreset.values.distance_km);
-  const [storeLat, setStoreLat] = useState(defaultPreset.values.store_latitude);
-  const [storeLon, setStoreLon] = useState(defaultPreset.values.store_longitude);
-  const [dropLat, setDropLat] = useState(defaultPreset.values.drop_latitude);
-  const [dropLon, setDropLon] = useState(defaultPreset.values.drop_longitude);
+  const [storeLatStr, setStoreLatStr] = useState(String(defaultPreset.values.store_latitude));
+  const [storeLonStr, setStoreLonStr] = useState(String(defaultPreset.values.store_longitude));
+  const [dropLatStr, setDropLatStr] = useState(String(defaultPreset.values.drop_latitude));
+  const [dropLonStr, setDropLonStr] = useState(String(defaultPreset.values.drop_longitude));
   const [orderHour, setOrderHour] = useState(defaultPreset.values.order_hour);
   const [orderDay, setOrderDay] = useState(defaultPreset.values.order_day_of_week);
   const [activePresetId, setActivePresetId] = useState<string>(defaultPreset.id);
@@ -61,12 +61,36 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
   const [whatIfResult, setWhatIfResult] = useState<WhatIfResponse | null>(null);
   const [wfLoading, setWfLoading] = useState(false);
 
-  const liveHaversineKm = useMemo(
-    () => calcHaversineKm(storeLat, storeLon, dropLat, dropLon),
-    [storeLat, storeLon, dropLat, dropLon]
-  );
+  const coordValidation = useMemo(() => {
+    const check = (raw: string, min: number, max: number, label: string) => {
+      const trimmed = raw.trim();
+      if (trimmed === "") return { value: NaN, error: `${label} wajib diisi.` };
+      const num = Number(trimmed);
+      if (!Number.isFinite(num)) return { value: NaN, error: `${label} harus berupa angka.` };
+      if (num < min || num > max) {
+        return { value: num, error: `Rentang ${min} s.d. ${max}.` };
+      }
+      return { value: num, error: null as string | null };
+    };
+    const slat = check(storeLatStr, -90, 90, "Store lat");
+    const slon = check(storeLonStr, -180, 180, "Store lon");
+    const dlat = check(dropLatStr, -90, 90, "Drop lat");
+    const dlon = check(dropLonStr, -180, 180, "Drop lon");
+    const hasError = Boolean(slat.error || slon.error || dlat.error || dlon.error);
+    return { slat, slon, dlat, dlon, hasError };
+  }, [storeLatStr, storeLonStr, dropLatStr, dropLonStr]);
 
-  const currentPayload = useCallback((): OrderPayload => {
+  const liveHaversineKm = useMemo(() => {
+    if (coordValidation.hasError) return null;
+    return calcHaversineKm(
+      coordValidation.slat.value,
+      coordValidation.slon.value,
+      coordValidation.dlat.value,
+      coordValidation.dlon.value
+    );
+  }, [coordValidation]);
+
+  const currentPayload = useCallback((): OrderPayload | null => {
     const base: OrderPayload = {
       agent_age: agentAge,
       agent_rating: agentRating,
@@ -82,10 +106,11 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
     if (locationMode === "distance") {
       base.distance_km = distanceKm;
     } else {
-      base.store_latitude = storeLat;
-      base.store_longitude = storeLon;
-      base.drop_latitude = dropLat;
-      base.drop_longitude = dropLon;
+      if (coordValidation.hasError) return null;
+      base.store_latitude = coordValidation.slat.value;
+      base.store_longitude = coordValidation.slon.value;
+      base.drop_latitude = coordValidation.dlat.value;
+      base.drop_longitude = coordValidation.dlon.value;
     }
     return base;
   }, [
@@ -101,10 +126,7 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
     policy,
     locationMode,
     distanceKm,
-    storeLat,
-    storeLon,
-    dropLat,
-    dropLon,
+    coordValidation,
   ]);
 
   const requestIdRef = useRef(0);
@@ -142,6 +164,9 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
     }
+    if (!payloadSnapshot) {
+      return;
+    }
     if (!hasMountedRef.current) {
       hasMountedRef.current = true;
       runPrediction(payloadSnapshot);
@@ -172,12 +197,13 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
     setArea(p.values.area);
     setCategory(p.values.category);
     setDistanceKm(p.values.distance_km);
-    setStoreLat(p.values.store_latitude);
-    setStoreLon(p.values.store_longitude);
-    setDropLat(p.values.drop_latitude);
-    setDropLon(p.values.drop_longitude);
+    setStoreLatStr(String(p.values.store_latitude));
+    setStoreLonStr(String(p.values.store_longitude));
+    setDropLatStr(String(p.values.drop_latitude));
+    setDropLonStr(String(p.values.drop_longitude));
     setOrderHour(p.values.order_hour);
     setOrderDay(p.values.order_day_of_week);
+    setError(null);
     setWhatIfResult(null);
   };
 
@@ -186,7 +212,12 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     setActivePresetId("");
     setWhatIfResult(null);
-    runPrediction(currentPayload());
+    const payload = currentPayload();
+    if (!payload) {
+      setError("Periksa kembali kolom koordinat yang bertanda merah sebelum menghitung risiko.");
+      return;
+    }
+    runPrediction(payload);
   };
 
   const runWhatIf = async (overrides?: {
@@ -194,6 +225,11 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
     distance_km?: number;
     vehicle?: string;
   }) => {
+    const basePayload = currentPayload();
+    if (!basePayload) {
+      setError("Perbaiki koordinat yang tidak valid terlebih dahulu sebelum simulasi What-If.");
+      return;
+    }
     setWfLoading(true);
     try {
       const ov = overrides ?? {
@@ -201,7 +237,7 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
         distance_km: wfDistance,
         vehicle: wfVehicle,
       };
-      const res = await simulateWhatIf(currentPayload(), ov, policy);
+      const res = await simulateWhatIf(basePayload, ov, policy);
       setWhatIfResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Gagal menjalankan simulasi What-If.");
@@ -213,12 +249,16 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
   const activeThreshold =
     policy === "customer_first" ? 0.45 : policy === "precision_first" ? 0.78 : 0.64;
 
+  const hasFormCoordWarning = locationMode === "coordinates" && coordValidation.hasError;
+
   return (
     <div className="space-y-8">
       {/* Live Architecture Diagram Strip (House Rule 7: small pulsing pipeline diagram) */}
       <PipelineDiagram
         threshold={activeThreshold}
-        distanceKm={locationMode === "distance" ? distanceKm : liveHaversineKm}
+        distanceKm={
+          locationMode === "distance" ? distanceKm : (liveHaversineKm ?? undefined)
+        }
         probabilityPct={prediction?.probability_pct}
         isSyncing={loading}
         runSeq={runSeq}
@@ -273,9 +313,12 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
       {error && (
         <div
           role="alert"
-          className="rounded-xl border border-[#c81e1e]/30 bg-white px-5 py-4 text-[15px] text-[#c81e1e]"
+          className="flex items-start gap-2.5 rounded-xl border border-[#c81e1e]/35 bg-[#c81e1e]/5 px-5 py-4 text-[15px] text-[#9b1c1c]"
         >
-          <strong className="font-semibold">Koneksi API gagal:</strong> {error}
+          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[#c81e1e]" />
+          <div>
+            <strong className="font-semibold">Peringatan validasi / API:</strong> {error}
+          </div>
         </div>
       )}
 
@@ -284,6 +327,7 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
         {/* LEFT CARD: Single clean white surface, internal sections separated by 1px rules (no nested boxes!) */}
         <form
           onSubmit={handleSubmit}
+          noValidate
           className="ts-card p-7 sm:p-8 lg:sticky lg:top-[88px] lg:col-span-6"
         >
           <div className="flex flex-wrap items-center justify-between gap-3 pb-6">
@@ -399,10 +443,11 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
                       key={city.name}
                       type="button"
                       onClick={() => {
-                        setStoreLat(city.storeLat);
-                        setStoreLon(city.storeLon);
-                        setDropLat(city.dropLat);
-                        setDropLon(city.dropLon);
+                        setStoreLatStr(String(city.storeLat));
+                        setStoreLonStr(String(city.storeLon));
+                        setDropLatStr(String(city.dropLat));
+                        setDropLonStr(String(city.dropLon));
+                        setError(null);
                       }}
                       className="rounded-md border border-[rgba(22,26,32,0.14)] bg-[#f5f4f0] px-2.5 py-1.5 text-[13px] font-medium text-[#161a20] transition-colors hover:border-[#161a20]"
                     >
@@ -412,10 +457,34 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
                 </div>
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   {[
-                    { id: "slat", label: "Store lat", val: storeLat, set: setStoreLat },
-                    { id: "slon", label: "Store lon", val: storeLon, set: setStoreLon },
-                    { id: "dlat", label: "Drop lat", val: dropLat, set: setDropLat },
-                    { id: "dlon", label: "Drop lon", val: dropLon, set: setDropLon },
+                    {
+                      id: "slat",
+                      label: "Store lat",
+                      val: storeLatStr,
+                      set: setStoreLatStr,
+                      err: coordValidation.slat.error,
+                    },
+                    {
+                      id: "slon",
+                      label: "Store lon",
+                      val: storeLonStr,
+                      set: setStoreLonStr,
+                      err: coordValidation.slon.error,
+                    },
+                    {
+                      id: "dlat",
+                      label: "Drop lat",
+                      val: dropLatStr,
+                      set: setDropLatStr,
+                      err: coordValidation.dlat.error,
+                    },
+                    {
+                      id: "dlon",
+                      label: "Drop lon",
+                      val: dropLonStr,
+                      set: setDropLonStr,
+                      err: coordValidation.dlon.error,
+                    },
                   ].map((f) => (
                     <div key={f.id}>
                       <label htmlFor={f.id} className="block text-[13px] font-medium text-[#58606d]">
@@ -426,23 +495,47 @@ export default function SingleOrderTab({ policy }: SingleOrderTabProps) {
                         type="number"
                         step="0.0001"
                         value={f.val}
-                        onChange={(e) => f.set(parseFloat(e.target.value) || 0)}
-                        className="mt-1.5 h-11 w-full rounded-lg border border-[rgba(22,26,32,0.18)] bg-white px-3 font-mono text-[14px] text-[#161a20] tabular-nums"
+                        aria-invalid={Boolean(f.err)}
+                        onChange={(e) => {
+                          f.set(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        className={`mt-1.5 h-11 w-full rounded-lg border bg-white px-3 font-mono text-[14px] text-[#161a20] tabular-nums ${
+                          f.err
+                            ? "border-[#c81e1e] bg-[#c81e1e]/5"
+                            : "border-[rgba(22,26,32,0.18)]"
+                        }`}
                       />
+                      {f.err && (
+                        <p role="alert" className="mt-1 text-[12px] font-medium text-[#c81e1e]">
+                          {f.err}
+                        </p>
+                      )}
                     </div>
                   ))}
                 </div>
-                <p className="text-[14px] text-[#58606d]">
-                  Jarak Haversine terhitung:{" "}
-                  <strong
-                    className={`font-mono font-semibold tabular-nums ${
-                      liveHaversineKm > 10 ? "text-[#c81e1e]" : "text-[#0f766e]"
-                    }`}
-                  >
-                    {liveHaversineKm.toFixed(2)} km
-                  </strong>{" "}
-                  {liveHaversineKm > 10 ? "(di atas ambang 10 km)" : "(dalam ambang aman 10 km)"}
-                </p>
+                {hasFormCoordWarning ? (
+                  <p role="alert" className="text-[13px] font-medium text-[#c81e1e]">
+                    Masukkan 4 koordinat valid (Lintang -90 s.d. 90, Bujur -180 s.d. 180) untuk
+                    menghitung jarak Haversine.
+                  </p>
+                ) : (
+                  <p className="text-[14px] text-[#58606d]">
+                    Jarak Haversine terhitung:{" "}
+                    <strong
+                      className={`font-mono font-semibold tabular-nums ${
+                        (liveHaversineKm ?? 0) > 10 ? "text-[#c81e1e]" : "text-[#0f766e]"
+                      }`}
+                    >
+                      {(liveHaversineKm ?? 0).toFixed(2)} km
+                    </strong>{" "}
+                    {(liveHaversineKm ?? 0) > 100
+                      ? "(peringatan: jarak sangat jauh, periksa koordinat toko & tujuan)"
+                      : (liveHaversineKm ?? 0) > 10
+                      ? "(di atas ambang 10 km)"
+                      : "(dalam ambang aman 10 km)"}
+                  </p>
+                )}
                 <p className="text-[12px] text-[#58606d]">
                   Asumsi domain dataset India: koreksi <code>abs()</code> menormalkan typo koordinat negatif.
                 </p>

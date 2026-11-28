@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useMemo, useRef, useState } from "react";
-import { Download, FileUp, Loader2, Search } from "lucide-react";
+import { AlertTriangle, Download, FileUp, Loader2, Search } from "lucide-react";
 import {
   BatchOrderRow,
   BatchResponse,
@@ -26,9 +26,28 @@ export default function BatchScreenerTab({ policy }: BatchScreenerTabProps) {
   const [searchTerm, setSearchTerm] = useState("");
   const [sourceLabel, setSourceLabel] = useState<string>("");
 
+  const MAX_CSV_BYTES = 20 * 1024 * 1024;
+
   const handleUploadFile = async (file: File) => {
-    setLoading(true);
     setError(null);
+    if (!file.name.toLowerCase().endsWith(".csv")) {
+      setError(
+        `Format file tidak didukung ("${file.name}"). Harap unggah berkas berformat .csv.`
+      );
+      return;
+    }
+    if (file.size === 0) {
+      setError("Berkas CSV kosong (0 byte). Pilih file yang berisi data pesanan.");
+      return;
+    }
+    if (file.size > MAX_CSV_BYTES) {
+      setError(
+        `Ukuran file ${(file.size / 1048576).toFixed(1)} MB melebihi batas maksimum 20 MB.`
+      );
+      return;
+    }
+
+    setLoading(true);
     setSourceLabel(file.name);
     try {
       const data = await uploadBatchCsv(file, policy);
@@ -38,6 +57,7 @@ export default function BatchScreenerTab({ policy }: BatchScreenerTabProps) {
       setError(err instanceof Error ? err.message : "Gagal memproses berkas CSV.");
     } finally {
       setLoading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
 
@@ -216,9 +236,15 @@ export default function BatchScreenerTab({ policy }: BatchScreenerTabProps) {
         </div>
 
         {error && (
-          <p role="alert" className="mt-4 text-[14px] font-medium text-[#c81e1e]">
-            {error}
-          </p>
+          <div
+            role="alert"
+            className="mt-4 flex items-start gap-2.5 rounded-xl border border-[#c81e1e]/35 bg-[#c81e1e]/5 px-4 py-3 text-[14px] text-[#9b1c1c]"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#c81e1e]" />
+            <div>
+              <strong className="font-semibold">Peringatan unggah berkas:</strong> {error}
+            </div>
+          </div>
         )}
       </section>
 
