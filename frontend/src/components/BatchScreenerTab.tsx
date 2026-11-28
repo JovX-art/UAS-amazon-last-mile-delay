@@ -7,6 +7,7 @@ import {
   BatchResponse,
   PolicyMode,
   fetchSampleBatch,
+  getBatchExportUrl,
   uploadBatchCsv,
 } from "@/lib/api";
 
@@ -71,10 +72,11 @@ export default function BatchScreenerTab({ policy }: BatchScreenerTabProps) {
     });
   }, [result, activeThreshold]);
 
-  const liveAlertCount = useMemo(
-    () => liveOrders.filter((o) => o.is_delayed).length,
-    [liveOrders]
-  );
+  const liveAlertCount = useMemo(() => {
+    const exactByPolicy = result?.summary.alert_counts_by_policy?.[policy];
+    if (typeof exactByPolicy === "number") return exactByPolicy;
+    return liveOrders.filter((o) => o.is_delayed).length;
+  }, [result, policy, liveOrders]);
 
   const filteredOrders = useMemo(() => {
     return liveOrders.filter((row) => {
@@ -191,7 +193,8 @@ export default function BatchScreenerTab({ policy }: BatchScreenerTabProps) {
             Pilih berkas CSV atau jatuhkan di area ini
           </p>
           <p className="mt-1 text-[14px] text-[#58606d]">
-            Format kolom mengikuti <code>amazon_delivery.csv</code> (maksimal 1.000 baris sekali uji).
+            Format kolom mengikuti <code>amazon_delivery.csv</code> (maksimal 20 MB · hingga 50.000
+            baris sekali uji).
           </p>
           <input
             ref={fileInputRef}
@@ -308,12 +311,16 @@ export default function BatchScreenerTab({ policy }: BatchScreenerTabProps) {
                 </div>
                 <button
                   type="button"
-                  onClick={() =>
-                    exportCsv(
-                      liveOrders.filter((o) => o.risk_tier === "high"),
-                      "amazon_high_risk_orders.csv"
-                    )
-                  }
+                  onClick={() => {
+                    if (result.batch_id) {
+                      window.open(getBatchExportUrl(result.batch_id, "high", policy), "_blank");
+                    } else {
+                      exportCsv(
+                        liveOrders.filter((o) => o.risk_tier === "high"),
+                        "amazon_high_risk_orders.csv"
+                      );
+                    }
+                  }}
                   className="ts-btn-primary"
                 >
                   <Download className="h-4 w-4" />
@@ -321,13 +328,35 @@ export default function BatchScreenerTab({ policy }: BatchScreenerTabProps) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => exportCsv(liveOrders, "amazon_all_screened_orders.csv")}
+                  onClick={() => {
+                    if (result.batch_id) {
+                      window.open(getBatchExportUrl(result.batch_id, "all", policy), "_blank");
+                    } else {
+                      exportCsv(liveOrders, "amazon_all_screened_orders.csv");
+                    }
+                  }}
                   className="ts-btn-secondary"
                 >
                   <span>Unduh semua</span>
                 </button>
               </div>
             </div>
+
+            {result.is_truncated_preview && (
+              <div className="border-b border-[rgba(22,26,32,0.10)] bg-[#f5f4f0] px-6 py-3 text-[13px] text-[#58606d]">
+                Menampilkan{" "}
+                <strong className="font-semibold text-[#161a20]">
+                  {(result.preview_count ?? result.orders.length).toLocaleString("id-ID")} sampel
+                  representatif
+                </strong>{" "}
+                dari{" "}
+                <strong className="font-semibold text-[#161a20]">
+                  {result.summary.total_screened.toLocaleString("id-ID")} pesanan terprediksi
+                </strong>{" "}
+                agar tabel tetap cepat. Klik tombol <strong className="text-[#161a20]">Unduh CSV</strong>{" "}
+                untuk mengunduh seluruh baris hasil prediksi lengkap.
+              </div>
+            )}
 
             <div className="max-h-[540px] overflow-auto">
               <table className="w-full border-collapse text-left text-[14px]">

@@ -18,6 +18,7 @@ from typing import Literal, Optional
 import pandas as pd
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from engine import (
@@ -30,7 +31,7 @@ from engine import (
     VALID_WEATHERS,
 )
 
-MAX_CSV_BYTES = 5 * 1024 * 1024  # 5 MB upload guard
+MAX_CSV_BYTES = 20 * 1024 * 1024  # 20 MB upload guard (supports full amazon_delivery.csv ~5.7 MB)
 
 WeatherLiteral = Literal["Sunny", "Cloudy", "Fog", "Stormy", "Sandstorms", "Windy"]
 TrafficLiteral = Literal["Low", "Medium", "High", "Jam"]
@@ -199,7 +200,7 @@ def simulate_what_if(req: WhatIfRequest):
 async def screen_batch_csv(
     file: UploadFile = File(...),
     policy: Literal["customer_first", "balanced", "precision_first"] = Query("balanced"),
-    max_rows: int = Query(1000, ge=10, le=5000),
+    max_rows: int = Query(50000, ge=10, le=100000),
 ):
     if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="File harus berformat .csv")
@@ -208,7 +209,7 @@ async def screen_batch_csv(
         if len(raw_bytes) > MAX_CSV_BYTES:
             raise HTTPException(
                 status_code=413,
-                detail="Ukuran file CSV melebihi batas maksimum 5 MB.",
+                detail="Ukuran file CSV melebihi batas maksimum 20 MB.",
             )
         df_raw = pd.read_csv(io.BytesIO(raw_bytes))
         return engine.screen_batch_dataframe(df_raw, policy=policy, max_rows=max_rows)
@@ -218,6 +219,28 @@ async def screen_batch_csv(
         raise HTTPException(status_code=422, detail=str(ve))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Gagal memproses CSV: {exc}")
+
+
+@app.get("/api/batch/export/{batch_id}")
+def export_batch_csv(
+    batch_id: str,
+    tier: Literal["high", "all"] = Query("high"),
+    policy: Literal["customer_first", "balanced", "precision_first"] = Query("balanced"),
+):
+    """Stream full batch screening results as downloadable CSV (all rows, not truncated)."""
+    if batch_id not in engine._batch_cache:
+        raise HTTPException(
+            status_code=404,
+            detail="Sesi batch tidak ditemukan atau sudah kedaluwarsa. Unggah ulang CSV.",
+        )
+    filename = (
+        "amazon_high_risk_orders.csv" if tier == "high" else "amazon_all_screened_orders.csv"
+    )
+    return StreamingResponse(
+        engine.iter_batch_export_csv(batch_id, tier=tier, policy=policy),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/api/batch/sample")

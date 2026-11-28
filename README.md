@@ -8,15 +8,16 @@ Aplikasi web interaktif *full-stack* (**Next.js 15 + Tailwind CSS + Python FastA
 - **Simulasi Pesanan Tunggal & Live Auto-Predict**: Dual-mode input lokasi (Koordinat Haversine + 5 preset kota India *atau* slider jarak `Distance_km`), 4 skenario cepat 1-klik, diagram alur inferensi animatif (`01 → 04`), *Risk Gauge* interaktif, serta daftar rekomendasi mitigasi operasional (*Responsible AI*, bebas diskriminasi usia).
 - **Simulasi Intervensi What-If**: Mengukur sensitivitas perubahan rating kurir, jarak *micro-hub*, dan armada terhadap probabilitas keterlambatan sebelum dan sesudah intervensi.
 - **Global Policy Threshold Switcher**: Berpindah secara instan antara `Prime (0.45)`, `Seimbang (0.64)`, dan `Ketat (0.78)` yang langsung menyinkronkan tab `Simulasi` maupun `Batch CSV`.
-- **Batch CSV Uploader & Screener**: Unggah berkas CSV (maks. 5 MB) atau muat 120 sampel nyata, penyaringan otomatis pesanan `High Risk (>65%)`, transparansi audit data korup/imputasi, dan ekspor hasil ke CSV.
+- **Batch CSV Uploader & Screener**: Unggah berkas CSV (maks. 20 MB / hingga 50.000 baris, mendukung penuh `amazon_delivery.csv`) atau muat 120 sampel nyata, penyaringan otomatis pesanan `High Risk (>65%)`, transparansi audit data korup/imputasi, dan *streaming* ekspor CSV penuh.
 - **Dashboard Analitik & Kalkulator ROI**: Grafik Efek Pareto (`27,1% → 86,3%`), perbandingan 3 lapis *Raw vs Final*, *Permutation Feature Importance*, distribusi wilayah & audit *confounding* armada, serta kalkulator dampak bisnis bulanan interaktif yang tersinkronisasi dengan `GET /api/analytics`.
 
 ### Backend (`backend/` — siap deploy ke Render / Railway / Docker)
-- FastAPI + `model_keterlambatan_amazon.joblib` (`scikit-learn==1.9.0`) + validasi Pydantic ketat (`Literal`) & batas upload 5 MB:
+- FastAPI + `model_keterlambatan_amazon.joblib` (`scikit-learn==1.9.0`) + validasi Pydantic ketat (`Literal`) & batas upload 20 MB:
   - `GET /health` — status server, daftar fitur, & konfigurasi ambang kebijakan
   - `POST /api/predict` — inferensi pesanan tunggal + *feature engineering* Haversine + *Prescriptive Decision Engine*
   - `POST /api/what-if` — simulasi *counterfactual* observasional sebelum vs sesudah intervensi
-  - `POST /api/batch` — *screening* massal CSV (*vectorized*) dengan pelacakan baris korup & imputasi
+  - `POST /api/batch` — *screening* massal CSV (*vectorized*, hingga 50.000 baris) dengan pelacakan baris korup & imputasi
+  - `GET /api/batch/export/{batch_id}` — unduh *streaming* seluruh baris hasil prediksi CSV
   - `GET /api/batch/sample` — 120 sampel nyata untuk demo cepat
   - `GET /api/analytics` — metrik evaluasi model terverifikasi
 

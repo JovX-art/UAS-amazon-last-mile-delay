@@ -79,8 +79,11 @@ export interface BatchOrderRow {
 }
 
 export interface BatchResponse {
+  batch_id?: string;
   policy: PolicyMode;
   threshold: number;
+  preview_count?: number;
+  is_truncated_preview?: boolean;
   summary: {
     original_rows: number;
     dropped_corrupt_rows: number;
@@ -94,6 +97,7 @@ export interface BatchResponse {
     low_risk_pct: number;
     alert_count: number;
     alert_pct: number;
+    alert_counts_by_policy?: Record<PolicyMode, number>;
     avg_risk_pct: number;
   };
   orders: BatchOrderRow[];
@@ -225,11 +229,19 @@ export async function simulateWhatIf(
 export async function uploadBatchCsv(file: File, policy: PolicyMode): Promise<BatchResponse> {
   const form = new FormData();
   form.append("file", file);
-  const res = await fetch(`${API_BASE_URL}/api/batch?policy=${policy}&max_rows=1000`, {
+  const res = await fetch(`${API_BASE_URL}/api/batch?policy=${policy}&max_rows=50000`, {
     method: "POST",
     body: form,
   });
   return handleResponse<BatchResponse>(res);
+}
+
+export function getBatchExportUrl(
+  batchId: string,
+  tier: "high" | "all",
+  policy: PolicyMode
+): string {
+  return `${API_BASE_URL}/api/batch/export/${encodeURIComponent(batchId)}?tier=${tier}&policy=${policy}`;
 }
 
 export async function fetchSampleBatch(policy: PolicyMode, n = 120): Promise<BatchResponse> {

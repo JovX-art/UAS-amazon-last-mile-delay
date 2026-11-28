@@ -5,10 +5,14 @@ SLA Segmented Grocery >33m vs Non-Grocery >160m, Responsible AI rules).
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import csv
+import io
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
+import uuid
 
 import joblib
 import numpy as np
@@ -215,6 +219,8 @@ class DeliveryInferenceEngine:
             **self.artifact.get("policy_thresholds", {}),
         }
         self.features: List[str] = list(self.artifact["features"])
+        # Lightweight LRU cache (max 3 recent batches) for full-dataset CSV export
+        self._batch_cache: OrderedDict[str, pd.DataFrame] = OrderedDict()
 
     @staticmethod
     def _resolve_model_path(explicit_path: Optional[str]) -> Path:
@@ -354,7 +360,11 @@ class DeliveryInferenceEngine:
         }
 
     def screen_batch_dataframe(
-        self, df_raw: pd.DataFrame, policy: str = "balanced", max_rows: int = 2000
+        self,
+        df_raw: pd.DataFrame,
+        policy: str = "balanced",
+        max_rows: int = 50000,
+        preview_limit: int = 1200,
     ) -> Dict[str, Any]:
         """
         Clean raw CSV (compatible with amazon_delivery.csv or pre-engineered CSV),
@@ -455,61 +465,97 @@ class DeliveryInferenceEngine:
         if "Order_ID" not in df.columns:
             df["Order_ID"] = [f"ORD-{i+1:05d}" for i in range(len(df))]
 
-        # Vectorized inference
+        # Vectorized inference across all cleaned rows (fast even on full 43k+ amazon_delivery.csv)
         X_batch = df[self.features]
-        probs = self.pipeline.predict_proba(X_batch)[:, 1]
+        probs = self.pipeline.predict_proba(X_batch)[:, 1].astype(float)
         th = float(self.policy_thresholds.get(policy, self.optimal_threshold))
+        total_screened = len(probs)
+
+        high_mask = probs > 0.65
+        med_mask = (probs >= 0.30) & (~high_mask)
+        low_mask = probs < 0.30
+        alert_mask = probs >= th
+
+        high_cnt = int(np.sum(high_mask))
+        med_cnt = int(np.sum(med_mask))
+        low_cnt = int(np.sum(low_mask))
+        alert_cnt = int(np.sum(alert_mask))
+
+        alert_counts_by_policy = {
+            mode: int(np.sum(probs >= float(mode_th)))
+            for mode, mode_th in self.policy_thresholds.items()
+        }
+
+        # Build compact scored DataFrame sorted highest-risk first for fast export & preview slicing
+        sort_idx = np.argsort(-probs)
+        scored = pd.DataFrame({
+            "order_id": df["Order_ID"].astype(str).to_numpy()[sort_idx],
+            "Agent_Age": df["Agent_Age"].astype(int).to_numpy()[sort_idx],
+            "Agent_Rating": np.round(df["Agent_Rating"].astype(float).to_numpy()[sort_idx], 2),
+            "Weather": df["Weather"].astype(str).to_numpy()[sort_idx],
+            "Traffic": df["Traffic"].astype(str).to_numpy()[sort_idx],
+            "Vehicle": df["Vehicle"].astype(str).to_numpy()[sort_idx],
+            "Area": df["Area"].astype(str).to_numpy()[sort_idx],
+            "Category": df["Category"].astype(str).to_numpy()[sort_idx],
+            "Distance_km": np.round(df["Distance_km"].astype(float).to_numpy()[sort_idx], 2),
+            "Order_Hour": df["Order_Hour"].astype(int).to_numpy()[sort_idx],
+            "Is_Peak_Hour": df["Is_Peak_Hour"].astype(int).to_numpy()[sort_idx],
+            "prob": probs[sort_idx],
+        })
+
+        batch_id = uuid.uuid4().hex[:12]
+        self._batch_cache[batch_id] = scored
+        while len(self._batch_cache) > 3:
+            self._batch_cache.popitem(last=False)
+
+        # Keep browser snappy on huge CSVs by returning a balanced representative preview (max 1,200 rows)
+        is_truncated = total_screened > preview_limit
+        if not is_truncated:
+            preview_df = scored
+        else:
+            p_arr = scored["prob"].to_numpy()
+            idx_high = np.flatnonzero(p_arr > 0.65)[:600]
+            idx_med = np.flatnonzero((p_arr >= 0.30) & (p_arr <= 0.65))[:300]
+            idx_low = np.flatnonzero(p_arr < 0.30)[:300]
+            selected = np.sort(np.concatenate([idx_high, idx_med, idx_low]))
+            preview_df = scored.iloc[selected]
 
         records = []
-        high_cnt = med_cnt = low_cnt = alert_cnt = 0
-        for idx_pos, (_, r) in enumerate(df.iterrows()):
-            p = float(probs[idx_pos])
+        for r in preview_df.itertuples(index=False):
+            p = float(r.prob)
             tier = classify_risk_tier(p)
-            if tier["code"] == "high":
-                high_cnt += 1
-            elif tier["code"] == "medium":
-                med_cnt += 1
-            else:
-                low_cnt += 1
             is_del = p >= th
-            if is_del:
-                alert_cnt += 1
-
             row_dict = {
-                "Agent_Age": int(r["Agent_Age"]),
-                "Agent_Rating": round(float(r["Agent_Rating"]), 2),
-                "Weather": str(r["Weather"]),
-                "Traffic": str(r["Traffic"]),
-                "Vehicle": str(r["Vehicle"]),
-                "Area": str(r["Area"]),
-                "Category": str(r["Category"]),
-                "Distance_km": round(float(r["Distance_km"]), 2),
-                "Order_Hour": int(r["Order_Hour"]),
-                "Is_Peak_Hour": int(r["Is_Peak_Hour"]),
+                "Agent_Age": int(r.Agent_Age),
+                "Agent_Rating": float(r.Agent_Rating),
+                "Weather": str(r.Weather),
+                "Traffic": str(r.Traffic),
+                "Vehicle": str(r.Vehicle),
+                "Area": str(r.Area),
+                "Category": str(r.Category),
+                "Distance_km": float(r.Distance_km),
+                "Order_Hour": int(r.Order_Hour),
+                "Is_Peak_Hour": int(r.Is_Peak_Hour),
             }
             actions = build_prescriptive_actions(row_dict, p, th)
-            primary_action = actions[0]["title"]
-            all_actions_str = " | ".join(a["title"] for a in actions)
-
             records.append({
-                "order_id": str(r["Order_ID"]),
+                "order_id": str(r.order_id),
                 **row_dict,
                 "probability_pct": round(p * 100.0, 2),
                 "risk_tier": tier["code"],
                 "risk_tier_label": tier["label"],
                 "status_label": "BERISIKO TERLAMBAT" if is_del else "TEPAT WAKTU",
                 "is_delayed": bool(is_del),
-                "primary_action": primary_action,
-                "all_actions": all_actions_str,
+                "primary_action": actions[0]["title"],
+                "all_actions": " | ".join(a["title"] for a in actions),
             })
 
-        # Sort highest risk first
-        records.sort(key=lambda x: x["probability_pct"], reverse=True)
-        total_screened = len(records)
-
         return {
+            "batch_id": batch_id,
             "policy": policy,
             "threshold": round(th, 2),
+            "preview_count": len(records),
+            "is_truncated_preview": is_truncated,
             "summary": {
                 "original_rows": original_rows,
                 "dropped_corrupt_rows": dropped_corrupt,
@@ -523,10 +569,84 @@ class DeliveryInferenceEngine:
                 "low_risk_pct": round(low_cnt / total_screened * 100, 1),
                 "alert_count": alert_cnt,
                 "alert_pct": round(alert_cnt / total_screened * 100, 1),
+                "alert_counts_by_policy": alert_counts_by_policy,
                 "avg_risk_pct": round(float(np.mean(probs) * 100.0), 2),
             },
             "orders": records,
         }
+
+    def iter_batch_export_csv(
+        self, batch_id: str, tier: str = "high", policy: str = "balanced"
+    ) -> Iterator[str]:
+        """Stream full CSV export (all screened rows or high-risk subset) from cached batch."""
+        scored = self._batch_cache.get(batch_id)
+        if scored is None:
+            raise KeyError("Sesi batch tidak ditemukan atau sudah kedaluwarsa. Unggah ulang CSV.")
+
+        th = float(self.policy_thresholds.get(policy, self.optimal_threshold))
+        subset = scored[scored["prob"] > 0.65] if tier == "high" else scored
+
+        headers = [
+            "Order_ID",
+            "Probabilitas_Terlambat_Pct",
+            "Risk_Tier",
+            "Status_Prediksi",
+            "Agent_Rating",
+            "Distance_km",
+            "Traffic",
+            "Weather",
+            "Vehicle",
+            "Area",
+            "Category",
+            "Order_Hour",
+            "Rekomendasi_Aksi_Otomatis",
+        ]
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(headers)
+        yield buf.getvalue()
+        buf.seek(0)
+        buf.truncate(0)
+
+        for idx, r in enumerate(subset.itertuples(index=False), start=1):
+            p = float(r.prob)
+            t = classify_risk_tier(p)
+            is_del = p >= th
+            row_dict = {
+                "Agent_Age": int(r.Agent_Age),
+                "Agent_Rating": float(r.Agent_Rating),
+                "Weather": str(r.Weather),
+                "Traffic": str(r.Traffic),
+                "Vehicle": str(r.Vehicle),
+                "Area": str(r.Area),
+                "Category": str(r.Category),
+                "Distance_km": float(r.Distance_km),
+                "Order_Hour": int(r.Order_Hour),
+                "Is_Peak_Hour": int(r.Is_Peak_Hour),
+            }
+            actions = build_prescriptive_actions(row_dict, p, th)
+            writer.writerow([
+                str(r.order_id),
+                round(p * 100.0, 2),
+                t["label"],
+                "BERISIKO TERLAMBAT" if is_del else "TEPAT WAKTU",
+                float(r.Agent_Rating),
+                float(r.Distance_km),
+                str(r.Traffic),
+                str(r.Weather),
+                str(r.Vehicle),
+                str(r.Area),
+                str(r.Category),
+                int(r.Order_Hour),
+                " | ".join(a["title"] for a in actions),
+            ])
+            if idx % 1000 == 0:
+                yield buf.getvalue()
+                buf.seek(0)
+                buf.truncate(0)
+        rem = buf.getvalue()
+        if rem:
+            yield rem
 
 
 # Verified Executive Analytics metrics from amazon_delivery (1).ipynb (43,594 clean rows, 0 errors)
