@@ -1,6 +1,18 @@
 # Amazon Last-Mile Delivery Delay Risk & Prescriptive Decision Engine
 
-Aplikasi web interaktif *full-stack* (**Next.js 15 + Tailwind CSS + Python FastAPI**) untuk deployment model **Random Forest (Tuned)** hasil metodologi CRISP-DM (`ROC-AUC 0,9625` · `Akurasi 90,11%` · `Gap F1 latih–uji 0,0188` pada 43.594 pengiriman tervalidasi).
+Aplikasi web interaktif *full-stack* (**Next.js 15 + Tailwind CSS + Python FastAPI**) dan notebook pemodelan klasifikasi CRISP-DM (**AM552 Data Science of IS — Kelompok 10**) untuk prediksi keterlambatan pengiriman *last-mile* menggunakan model **Random Forest (Tuned)** (`ROC-AUC 0,9625` · `Akurasi 90,11%` · `Gap F1 latih–uji 0,0188` pada 43.594 pengiriman tervalidasi).
+
+- **Live Prototype (Vercel)**: https://uas-amazon-last-mile-delay.vercel.app
+- **Author (Klasifikasi & Deployment)**: Prince Jovan Mahkotarama (`682024024`)
+
+## Struktur Repository
+
+- **`notebooks/`** — Notebook klasifikasi & dataset agar dapat langsung direproduksi (*Run All*):
+  - `682024024_10_DS.ipynb` — Pipeline CRISP-DM klasifikasi lengkap (EDA, Eksperimen A–F, perbandingan 4 model, *hyperparameter tuning* & validasi 4 metode *tuning* 4.2.1, *threshold tuning* OOF, *Permutation Importance*, analisis *confounding*, *Responsible AI*, dan ekspor artefak `.joblib`).
+  - `amazon_delivery.csv` — Dataset mentah *Amazon Delivery Dataset* (43.739 baris × 16 kolom). Kredit & sumber resmi: [Sujal Suthar — Amazon Delivery Dataset (Kaggle)](https://www.kaggle.com/datasets/sujalsuthar/amazon-delivery-dataset).
+  - *(Catatan: Notebook pendekatan clustering dikelola secara terpisah oleh anggota tim terkait sesuai pembagian kerja & kepemilikan kode.)*
+- **`frontend/`** — Antarmuka web produksi Next.js 15 (*deployed* di Vercel).
+- **`backend/`** — Layanan REST API inferensi FastAPI + artefak `model_keterlambatan_amazon.joblib` (*deployed* di Railway).
 
 ## Fitur Utama
 
